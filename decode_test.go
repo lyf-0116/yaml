@@ -1530,6 +1530,47 @@ func (s *S) TestMergeNestedStruct(c *C) {
 	c.Assert(testm["outer"], DeepEquals, wantm)
 }
 
+var mergeKeyIdentityTests = `
+def: &def
+  1: merged
+  2: fromsource
+maplit:
+  <<: *def
+  1: literal
+`
+
+func (s *S) TestMergeKeyIdentityMap(c *C) {
+	// A literal key must win over the merge source even when the source key
+	// is unmarshalled as a different Go type (int here vs. string in the map).
+	var m map[string]map[interface{}]interface{}
+	err := yaml.Unmarshal([]byte(mergeKeyIdentityTests), &m)
+	c.Assert(err, IsNil)
+	c.Assert(m["maplit"], DeepEquals, map[interface{}]interface{}{
+		1: "literal",
+		2: "fromsource",
+	})
+}
+
+func (s *S) TestMergeKeyIdentityStruct(c *C) {
+	// The inline map of a struct uses string keys, while the merge source
+	// resolves the same key text to an int. The suppression set must compare
+	// resolved tag/value identities rather than Go values or raw names.
+	type Inner struct {
+		M map[string]string `yaml:",inline"`
+	}
+	type Data struct {
+		Def    map[string]string `yaml:"def"`
+		Maplit Inner            `yaml:"maplit"`
+	}
+	var d Data
+	err := yaml.Unmarshal([]byte(mergeKeyIdentityTests), &d)
+	c.Assert(err, IsNil)
+	c.Assert(d.Maplit.M, DeepEquals, map[string]string{
+		"1": "literal",
+		"2": "fromsource",
+	})
+}
+
 var unmarshalNullTests = []struct {
 	input              string
 	pristine, expected func() interface{}
@@ -1679,6 +1720,28 @@ var unmarshalStrictTests = []struct {
 		9:   4,
 	},
 	error: `yaml: unmarshal errors:\n  line 4: mapping key "9" already defined at line 2`,
+}, {
+	// Keys with the same text but different resolved tags are distinct.
+	data: "1: a\n\"1\": b\n",
+	value: map[interface{}]interface{}{
+		1:   "a",
+		"1": "b",
+	},
+}, {
+	// Keys resolving to the same tag and value are duplicates regardless
+	// of how they are spelled in the source.
+	unique: true,
+	data:   "10: a\n0x0A: b\n",
+	value: map[interface{}]interface{}{
+		10: "b",
+	},
+	error: `yaml: unmarshal errors:\n  line 2: mapping key "0x0A" already defined at line 1`,
+}, {
+	data: "true: a\n\"true\": b\n",
+	value: map[interface{}]interface{}{
+		true:   "a",
+		"true": "b",
+	},
 }}
 
 func (s *S) TestUnmarshalKnownFields(c *C) {
@@ -1699,7 +1762,11 @@ func (s *S) TestUnmarshalKnownFields(c *C) {
 		dec := yaml.NewDecoder(bytes.NewBuffer([]byte(item.data)))
 		dec.KnownFields(item.known)
 		err := dec.Decode(value.Interface())
-		c.Assert(err, ErrorMatches, item.error)
+		if item.error == "" {
+			c.Assert(err, IsNil)
+		} else {
+			c.Assert(err, ErrorMatches, item.error)
+		}
 	}
 }
 

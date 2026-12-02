@@ -324,7 +324,7 @@ type decoder struct {
 	aliasCount  int
 	aliasDepth  int
 
-	mergedFields map[interface{}]bool
+	mergedFields map[mapKey]bool
 }
 
 var (
@@ -726,6 +726,35 @@ func settableValueOf(i interface{}) reflect.Value {
 	return sv
 }
 
+// mapKey is the resolved identity of a mapping key: two keys denote the same
+// entry only when they resolve to the same tag and value. Comparing raw node
+// text would conflate values with different tags (e.g. 1 and "1") and would
+// miss values spelled differently but resolved identically (e.g. 10 and 0x0A).
+type mapKey struct {
+	tag string
+	v   interface{}
+}
+
+// keyIdentity resolves a mapping key node into its tag/value identity. It
+// follows aliases and mirrors the scalar resolution performed while decoding.
+func (d *decoder) keyIdentity(n *Node) mapKey {
+	for n.Kind == AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	if n.indicatedString() {
+		return mapKey{strTag, n.Value}
+	}
+	tag, resolved := resolve(n.Tag, n.Value)
+	if tag == binaryTag {
+		data, err := base64.StdEncoding.DecodeString(resolved.(string))
+		if err != nil {
+			failf("!!binary value contains invalid base64 data")
+		}
+		resolved = string(data)
+	}
+	return mapKey{tag, resolved}
+}
+
 func (d *decoder) sequence(n *Node, out reflect.Value) (good bool) {
 	l := len(n.Content)
 
@@ -768,13 +797,17 @@ func (d *decoder) mapping(n *Node, out reflect.Value) (good bool) {
 	l := len(n.Content)
 	if d.uniqueKeys {
 		nerrs := len(d.terrors)
+		seen := make(map[mapKey]int)
 		for i := 0; i < l; i += 2 {
 			ni := n.Content[i]
-			for j := i + 2; j < l; j += 2 {
-				nj := n.Content[j]
-				if ni.Kind == nj.Kind && ni.Value == nj.Value {
-					d.terrors = append(d.terrors, fmt.Sprintf("line %d: mapping key %#v already defined at line %d", nj.Line, nj.Value, ni.Line))
-				}
+			if isMerge(ni) {
+				continue
+			}
+			key := d.keyIdentity(ni)
+			if line, ok := seen[key]; ok {
+				d.terrors = append(d.terrors, fmt.Sprintf("line %d: mapping key %#v already defined at line %d", ni.Line, ni.Value, line))
+			} else {
+				seen[key] = ni.Line
 			}
 		}
 		if len(d.terrors) > nerrs {
@@ -831,7 +864,7 @@ func (d *decoder) mapping(n *Node, out reflect.Value) (good bool) {
 		k := reflect.New(kt).Elem()
 		if d.unmarshal(n.Content[i], k) {
 			if mergedFields != nil {
-				ki := k.Interface()
+				ki := d.keyIdentity(n.Content[i])
 				if mergedFields[ki] {
 					continue
 				}
@@ -913,10 +946,11 @@ func (d *decoder) mappingStruct(n *Node, out reflect.Value) (good bool) {
 		}
 		sname := name.String()
 		if mergedFields != nil {
-			if mergedFields[sname] {
+			fieldKey := d.keyIdentity(ni)
+			if mergedFields[fieldKey] {
 				continue
 			}
-			mergedFields[sname] = true
+			mergedFields[fieldKey] = true
 		}
 		if info, ok := sinfo.FieldsMap[sname]; ok {
 			if d.uniqueKeys {
@@ -959,11 +993,11 @@ func failWantMap() {
 func (d *decoder) merge(parent *Node, merge *Node, out reflect.Value) {
 	mergedFields := d.mergedFields
 	if mergedFields == nil {
-		d.mergedFields = make(map[interface{}]bool)
+		d.mergedFields = make(map[mapKey]bool)
 		for i := 0; i < len(parent.Content); i += 2 {
-			k := reflect.New(ifaceType).Elem()
-			if d.unmarshal(parent.Content[i], k) {
-				d.mergedFields[k.Interface()] = true
+			ni := parent.Content[i]
+			if !isMerge(ni) {
+				d.mergedFields[d.keyIdentity(ni)] = true
 			}
 		}
 	}
